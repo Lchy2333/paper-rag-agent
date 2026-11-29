@@ -9,7 +9,7 @@
 daemon 工作线程 + 队列，主循环在 q.get(timeout=...) 上等待：
 - 首 token：限期内无数据 → 抛 TimeoutError（瞬态，调用方可按 is_transient 重试）；
 - 首 token 后不限时：生成中途的哑掉由客户端 read 超时（llm_timeout）兜底；
-- 取消：每收到一个 chunk 检查 cancel_event，置位即抛 GenerationCancelled；
+- 取消：传入 cancel_event 时，队列等待最多 0.5s 一轮检查，收到 chunk 后也检查；
 - 流内异常：worker 透传到主循环原样重抛。
 工作线程 daemon=True，即使被挂起的流卡住也不阻塞进程退出。
 
@@ -23,6 +23,8 @@ import contextvars
 import queue
 import threading
 import time
+
+CANCEL_POLL_INTERVAL = 0.5
 
 
 class GenerationCancelled(Exception):
@@ -57,13 +59,19 @@ def iter_stream_with_guard(stream, first_token_timeout: float, cancel_event=None
     deadline = time.monotonic() + first_token_timeout
     first = True
     while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise GenerationCancelled()
         wait = deadline - time.monotonic() if first else None
+        if cancel_event is not None:
+            wait = min(CANCEL_POLL_INTERVAL, max(0.0, wait)) if wait is not None else CANCEL_POLL_INTERVAL
         try:
             item = q.get(timeout=max(0.0, wait) if wait is not None else None)
         except queue.Empty:
-            raise TimeoutError(
-                "首 token 超时（%.0fs 内无数据）" % first_token_timeout
-                if first else "LLM 流空闲超时（相邻 token 间隔过长）")
+            if cancel_event is not None and cancel_event.is_set():
+                raise GenerationCancelled()
+            if first and time.monotonic() >= deadline:
+                raise TimeoutError("首 token 超时（%.0fs 内无数据）" % first_token_timeout)
+            continue  # 短周期等待结束不代表模型超时；首响应截止时间不重置
         kind, payload = item
         if kind == "error":
             raise payload

@@ -81,7 +81,7 @@ event: error    → 执行失败
 - **三种事件源**：`graph.stream(stream_mode=["values","custom","messages"])`——`custom`（节点/工具插桩的阶段进度）、`messages`（LLM 逐字 token）、`values`（检测审批挂起）。
 - **节点插桩**：`call_llm` / `call_tool` 用 `get_stream_writer()` 发阶段事件；`HttpTool` 消费 RAG 的 `/search` SSE 进度（`search_rag` 标记 `"streaming": true`）。
 - **用同步 `graph.stream` 而非 `astream`**：`PostgresSaver` 只实现了同步 checkpoint 方法，`astream` 会抛 `NotImplementedError`（已在 `/chat/stream` 注释说明）。
-- **随时停止**：`call_llm` 改用 `llm.stream()` 逐字生成，每个 token 前检查取消开关（`threading.Event`）；`/chat/cancel` 置位开关 → 节点抛 `GenerationCancelled` → 流以 `event: cancel` 收尾。停止粒度 = 一个 token。
+- **主动停止**：`/chat/cancel` 设置取消标记（`threading.Event`）；`call_llm` 的队列消费者每轮最多等待 0.5 秒并检查标记，收到 chunk 后也检查，无需等待下一个 chunk。取消时抛 `GenerationCancelled`，SSE 以 `event: cancel` 收尾。数据到达即返回，不会固定延迟 0.5 秒；首响应期限不重置，短轮询不触发重试。此机制不强杀上游读取线程；同步工具仍在调用前检查，执行中不能立即停止。
 - **Token 用量统计（2026-10）**：`core/usage.py` 的 `UsageCallbackHandler` 挂 `config["callbacks"]`（节点零改动），`on_llm_end` 读 `usage_metadata` 累加（含子图内调用）；`event: usage` 载荷含 `query_total`（本次 query 增量）与 `session_total`（会话累计，基线 = SUM `query_usage` 表）。请求结束落库（`finally`，cancel/error 也落），前端消息下方 + 底部栏展示。
 - **上下文占用（2026-10）**：`core/model_limits.py` 在 lifespan 解析一次模型限额，算成 **输入预算** `input_budget`（`min(输入上限, 窗口 − 输出预留) − 安全余量`），注入 `UsageCallbackHandler`。`event: usage` 追加四个字段：
 
