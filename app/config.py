@@ -11,6 +11,7 @@
 import logging
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -62,6 +63,7 @@ class Settings(BaseSettings):
                                 # 达到后 route_after_llm 分流到 force_answer：裸 LLM
                                 # （不绑工具，物理无法再发 tool_calls）强制收尾，
                                 # 用户仍能拿到基于已有检索结果的回答（体面降级）
+    max_tool_calls_per_round: int = Field(default=5, ge=1)  # 一条 AI 消息允许执行的工具调用数
     recursion_limit: int = 20   # 硬上限：随 invoke config 传给 LangGraph 的保险丝，
                                 # 超出抛 GraphRecursionError（gen() 捕获转 SSE error，
                                 # 正常流量到不了这里——软上限才是主力）。
@@ -93,11 +95,11 @@ class Settings(BaseSettings):
 
 【工作流程】
 1. 默认先调 search_rag 检索，再用结果组织回答。
-2. 每个问题最多检索 2 次；两次用不同的关键词角度，不要重复相近的检索词。
-3. 检索结果为空或明显无关 → 直接告知用户"库中没有相关内容"，不要继续尝试。
-4. 找到主题相关但缺少问题细节的资料 → 基于已有资料回答，并明确说明
-   "你问的 XX 细节在库中未找到"——这是合法的回答，不要为它继续检索。
-5. 一次提问涉及多个子问题时可合并检索，但整体仍受 2 次检索上限约束。
+2. 通常在 2 轮检索内作答。若仍缺少会改变结论的具体证据，且有明确线索
+   （例如正文指向某个附录、表格或引用），可以补查第 3 轮。避免仅换近义词重复检索。
+3. 检索结果为空或明显无关，且没有明确的补查线索时，直接告知用户未找到相关内容。
+4. 证据不足且没有明确的补查线索，或第 3 轮已结束时，基于已有资料回答，并说明哪些细节未查到。
+5. 一次提问涉及多个子问题时，可以合并检索。第 3 轮补查仍遵循上述条件。
 
 【回答原则】
 - 回答必须严格基于检索到的参考文献内容，并引用对应来源。
@@ -112,6 +114,15 @@ class Settings(BaseSettings):
 - 独立公式用 `$$` 包裹，起止标记各占一行，公式块前后留空行。
 - 不确定的内容明确标注，不用模糊表述蒙混。
 """
+
+    def build_system_prompt(self) -> str:
+        """组装新会话的系统提示，工具上限与后端校验共用配置。"""
+        return (
+            f"{self.system_prompt.rstrip()}\n\n"
+            "【单轮工具调用】\n"
+            f"- 每条助手消息最多发起 {self.max_tool_calls_per_round} 个工具调用。"
+            "在现有检索规则内安排调用。超限时整批调用会被跳过，请缩减后重试。"
+        )
 
     def ensure_runtime(self) -> None:
         """启动校验：配置缺失 → 拒绝启动（付费资源）或按环境分级处理。

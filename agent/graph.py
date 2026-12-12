@@ -37,6 +37,7 @@ from agent.nodes import (
     compress_node,
     force_answer,
     guard_node,
+    reject_tool_batch,
     route_after_guard,
     route_after_llm,
     route_from_start,
@@ -51,6 +52,7 @@ def build_graph(llm, dispatcher, checkpointer=None, llm_tracker=None,
     graph.add_node("call_llm", call_llm(llm, dispatcher, tracker=llm_tracker))
     graph.add_node("guard", guard_node(dispatcher))
     graph.add_node("call_tool", call_tool(dispatcher))
+    graph.add_node("reject_tool_batch", reject_tool_batch)
     # 软上限收尾节点：裸 LLM（不绑工具）——工具轮次达 max_tool_rounds 时
     # route_after_llm 分流到这里，基于已有检索结果体面作答（P0，见压测总报告 §3.4）
     graph.add_node("force_answer", force_answer(llm))
@@ -65,6 +67,7 @@ def build_graph(llm, dispatcher, checkpointer=None, llm_tracker=None,
     else:
         graph.add_edge(START, "call_llm")
     graph.add_edge("call_tool", "call_llm")
+    graph.add_edge("reject_tool_batch", "call_llm")
     graph.add_edge("force_answer", END)
     graph.add_conditional_edges("call_llm", route_after_llm)
     graph.add_conditional_edges(

@@ -24,6 +24,7 @@ from agent.nodes import (
     force_answer,
     route_after_llm,
 )
+from app.config import settings
 from core import Dispatcher, ToolRegistry
 from core.tool import ToolBase, ToolResult
 
@@ -110,7 +111,13 @@ def test_call_tool_appends_hint_from_second_round():
     state["messages"] += [_tool_msg(call_id="c2")]
     state["messages"] += tool_node(state)["messages"]
     second = state["messages"][-1]
-    assert "已检索 2 次未获得足够依据" in second.content   # 第 2 轮起：追加收口提示
+    assert "可以补查第 3 轮" in second.content
+    assert "缺少会改变结论的具体证据且已有明确线索" in second.content
+
+    state["messages"] += [_tool_msg(call_id="c3")]
+    third = tool_node(state)["messages"][-1]
+    assert "请基于已有证据直接回答" in third.content
+    assert "可以补查" not in third.content
 
 
 # ── force_answer：裸 LLM 物理禁工具 + 协议安全 ──────────────────────────────
@@ -181,3 +188,80 @@ def test_engine_force_answer_end_to_end():
     last = llm.calls[-1]["messages"]
     assert isinstance(last[-1], SystemMessage) and "检索次数上限" in last[-1].content
     assert any(isinstance(m, ToolMessage) and "未执行" in m.content for m in last)  # 悬空已补
+
+
+@pytest.mark.parametrize(("limit", "batch_size", "expected_executed"), [(5, 5, 5), (5, 6, 0), (2, 3, 0)])
+def test_engine_enforces_tool_call_limit_before_dispatch(monkeypatch, limit, batch_size, expected_executed):
+    monkeypatch.setattr(settings, "max_tool_calls_per_round", limit)
+    stages = []
+    monkeypatch.setattr("agent.nodes.get_stream_writer", lambda: stages.append)
+    tool_calls = [
+        {"id": f"call_{index}", "name": "echo", "args": {"msg": str(index)}}
+        for index in range(batch_size)
+    ]
+    llm = FakeLLM([AIMessage(content="", tool_calls=tool_calls), AIMessage(content="回答")])
+    dispatcher = _dispatcher()
+    original_dispatch = dispatcher.dispatch
+    executed = []
+
+    def record_dispatch(*args, **kwargs):
+        executed.append(args[0])
+        return original_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(dispatcher, "dispatch", record_dispatch)
+    system = SystemMessage(content="已有会话的系统提示")
+    result = build_graph(llm, dispatcher).invoke({"messages": [system, HumanMessage("查询")]})
+
+    assert len(executed) == expected_executed
+    assert llm.calls[0]["messages"][0].content == system.content
+    assert result["messages"][0].content == system.content
+    feedback = [msg for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert [msg.tool_call_id for msg in feedback] == [call["id"] for call in tool_calls]
+    assert result["messages"][-1].content == "回答"
+    if expected_executed == 0:
+        assert all("单轮工具调用数超出上限" in msg.content for msg in feedback)
+        assert llm.calls[-1]["messages"][-batch_size:] == feedback
+        assert llm.calls[-1]["tools"]
+        assert any(
+            f"本轮 {batch_size} 条，最多 {limit} 条" in stage.get("label", "")
+            and "本轮工具调用均未执行" in stage["label"]
+            for stage in stages
+        )
+
+
+def test_new_conversation_system_prompt_uses_configured_tool_limit(monkeypatch):
+    monkeypatch.setattr(settings, "system_prompt", "自定义系统提示")
+    monkeypatch.setattr(settings, "max_tool_calls_per_round", 3)
+
+    prompt = settings.build_system_prompt()
+
+    assert prompt.startswith("自定义系统提示")
+    assert "每条助手消息最多发起 3 个工具调用" in prompt
+
+
+def test_engine_executes_corrected_batch(monkeypatch):
+    monkeypatch.setattr(settings, "max_tool_calls_per_round", 1)
+    original = AIMessage(content="", tool_calls=[
+        {"id": "over_a", "name": "echo", "args": {"msg": "a"}},
+        {"id": "over_b", "name": "echo", "args": {"msg": "b"}},
+    ])
+    llm = FakeLLM([original, _tool_msg(call_id="retry"), AIMessage(content="回答")])
+    result = build_graph(llm, _dispatcher()).invoke({"messages": [HumanMessage("查询")]})
+
+    feedback = [msg for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert [msg.tool_call_id for msg in feedback] == ["over_a", "over_b", "retry"]
+    assert all("均未执行" in msg.content for msg in feedback[:2])
+    assert feedback[-1].content.startswith("{'echo': 'q'}")
+    assert result["messages"][-1].content == "回答"
+
+
+def test_total_round_limit_still_wins_when_batch_is_oversized(monkeypatch):
+    monkeypatch.setattr(settings, "max_tool_calls_per_round", 1)
+    monkeypatch.setattr(settings, "max_tool_rounds", 2)
+    oversized = AIMessage(content="", tool_calls=[
+        {"id": "over_a", "name": "echo", "args": {}},
+        {"id": "over_b", "name": "echo", "args": {}},
+    ])
+    state = {"messages": [HumanMessage("查询"), _tool_msg(), oversized]}
+
+    assert route_after_llm(state) == "force_answer"
