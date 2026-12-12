@@ -40,8 +40,7 @@ FIRST_TOKEN_TIMEOUT = 30.0
 # prompt 管"早点停、停得体面"（但会被滚雪球稀释）；这两处结构管"永远停得下来"。
 # force_answer 用裸 LLM（不绑工具）——模型物理上无法再发 tool_calls，比任何指令都硬。
 FORCE_ANSWER_INSTRUCTION = (
-    "已达到检索次数上限。请基于以上已获取的信息直接回答用户；"
-    "未找到的部分明确说明，不要编造，也不要再尝试检索。"
+    "请基于以上已获取的信息直接回答用户；未找到的部分明确说明，不要编造，也不要再尝试检索。"
 )
 
 
@@ -183,19 +182,21 @@ def call_tool(dispatcher: Dispatcher) -> Callable:
         # 第 0 位的系统约束会被 23 轮工具结果淹没，而最新的工具结果永远是焦点。
         rounds = _tool_rounds_since_human(state["messages"])
         if rounds >= 2 and tool_msgs:
-            tool_msgs[-1].content += (
-                f"\n\n[系统提示] 已检索 {rounds} 次未获得足够依据。"
-                "若无更好的检索策略，请基于以上信息直接回答用户；未找到的部分明确说明。"
-            )
+            advice = "请基于已有证据直接回答，并明确说明未找到的部分。"
+            if rounds == 2:
+                advice = (
+                    "请先评估已有证据。仅当缺少会改变结论的具体证据且已有明确线索"
+                    "（例如正文指向某个附录、表格或引用）时，可以补查第 3 轮。"
+                    "若只是更换近义词，或没有明确线索，请基于已有证据作答，并说明未找到的部分。"
+                )
+            tool_msgs[-1].content += f"\n\n[系统提示] {advice}"
         return {"messages": tool_msgs}
 
     return node
 
 
 def route_after_llm(state: Dict[str, Any]) -> str:
-    """条件边：LLM 决定调工具 → 轮次未达软上限走 guard（先过审批）；
-    达软上限走 force_answer（裸 LLM 强制收尾）；否则结束。
-
+    """已达总轮次上限时收尾，单批超限时让模型调整，其余调用先过审批。
     软上限（settings.max_tool_rounds）给用户"基于已有证据的体面回答"，
     recursion_limit（invoke config）只在软上限失效时兜底——两层防线见
     loadtest/report-压测总报告.md §3.4/§8 P0。
@@ -205,12 +206,29 @@ def route_after_llm(state: Dict[str, Any]) -> str:
         return END
     if _tool_rounds_since_human(state["messages"]) >= settings.max_tool_rounds:
         return "force_answer"
+    if len(last.tool_calls) > settings.max_tool_calls_per_round:
+        return "reject_tool_batch"
     return "guard"
 
 
-def force_answer(llm) -> Callable:
-    """软着陆节点：工具轮次达上限后，用**不绑工具**的裸 LLM 强制收尾。
+def reject_tool_batch(state: Dict[str, Any]) -> Dict[str, Any]:
+    """回填超限原因，让模型在剩余轮次内重新生成合规的调用。"""
+    tool_calls = state["messages"][-1].tool_calls
+    limit = settings.max_tool_calls_per_round
+    reason = f"单轮工具调用数超出上限（本轮 {len(tool_calls)} 条，最多 {limit} 条）"
+    logger.warning("agent.reject_tool_batch tool_calls=%s limit=%s", len(tool_calls), limit)
+    get_stream_writer()({"label": f"{reason}，本轮工具调用均未执行，正在调整调用…"})
+    return {"messages": [
+        ToolMessage(
+            content=f"{reason}。本轮工具调用均未执行，没有检索结果。请重新发起最多 {limit} 条调用。",
+            tool_call_id=tc["id"],
+        )
+        for tc in tool_calls
+    ]}
 
+
+def force_answer(llm) -> Callable:
+    """达到工具总轮次上限时，用不绑工具的 LLM 收尾。
     与 recursion_limit 硬保险丝的分工：模型读了几十条候选 chunk，其实有素材
     可答——软上限把"检索失败"变成一次正常的、基于已有证据的回答；硬上限只在
     软上限失效时兜底（抛 GraphRecursionError，gen() 转 SSE error）。
@@ -231,16 +249,20 @@ def force_answer(llm) -> Callable:
             cancel_event = (config.get("configurable") or {}).get("cancel_event")
         if cancel_event is not None and cancel_event.is_set():
             raise GenerationCancelled()
-        rounds = _tool_rounds_since_human(state["messages"])
-        logger.warning("agent.force_answer rounds=%s —— 软上限收尾（降级计数）", rounds)
-        if writer is not None:
-            writer({"label": "已达检索次数上限，基于已有信息作答…"})
         last = state["messages"][-1]
+        reason = "已达检索次数上限"
+        logger.warning(
+            "agent.force_answer reason=tool_rounds rounds=%s tool_calls=%s",
+            _tool_rounds_since_human(state["messages"]),
+            len(last.tool_calls),
+        )
+        if writer is not None:
+            writer({"label": f"{reason}，基于已有信息作答…"})
         skip = [
-            ToolMessage(content="已达检索次数上限，本次工具调用未执行。", tool_call_id=tc["id"])
-            for tc in (getattr(last, "tool_calls", None) or [])
+            ToolMessage(content=f"{reason}，本次工具调用未执行。", tool_call_id=tc["id"])
+            for tc in last.tool_calls
         ]
-        msgs = list(state["messages"]) + skip + [SystemMessage(content=FORCE_ANSWER_INSTRUCTION)]
+        msgs = [*state["messages"], *skip, SystemMessage(content=f"已达到检索次数上限。{FORCE_ANSWER_INSTRUCTION}")]
         answer = llm.invoke(msgs, config) if config is not None else llm.invoke(msgs)
         if cancel_event is not None and cancel_event.is_set():
             raise GenerationCancelled()  # invoke 期间用户点了停止 → 丢弃结果，按取消收尾

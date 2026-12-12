@@ -141,7 +141,7 @@ async def lifespan(app: FastAPI):
     app.state.rag_proxy = rag_proxy
     app.state.llm_tracker = llm_tracker
     app.state.settings = settings
-    app.state.system_prompt = settings.system_prompt
+    app.state.system_prompt = settings.build_system_prompt()
     # 模型上下文限额：启动期解析一次（.env 写死 > models.dev 目录 > None），
     # 供 /chat 与 /chat/stream 注入 usage handler 算上下文占用率。
     app.state.llm_limits = resolve_llm_limits(settings)

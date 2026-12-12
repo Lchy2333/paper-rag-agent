@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 
 from agent.nodes import GenerationCancelled
@@ -233,7 +233,7 @@ async def chat_stream(req: ChatRequest, request: Request, user=CurrentUser):
                         # 只转发模型输出节点（call_tool 的 ToolMessage 会混进来，必须过滤掉）；
                         # force_answer（软上限收尾）的回答也要下发，否则降级路径用户收不到答案。
                         msg, meta = chunk if isinstance(chunk, tuple) else (chunk, {})
-                        if meta.get("langgraph_node") not in ("call_llm", "force_answer"):
+                        if isinstance(msg, ToolMessage) or meta.get("langgraph_node") not in ("call_llm", "force_answer"):
                             continue
                         text = msg.content if getattr(msg, "content", None) else ""
                         if isinstance(text, list):  # 多模态 content 可能是内容块列表
