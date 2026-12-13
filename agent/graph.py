@@ -1,32 +1,11 @@
-"""用官方 LangGraph 组装 ReAct 图（含人工审批护栏 + 上下文压缩）。
+"""组装 ReAct 图，支持审批、上下文压缩和并行论文检索。
 
-                          START
-                            │ (compress=True：上次实测水位超阈值)
-                            ▼
-        ┌──(False)──────► call_llm ──(无 tool_calls)──► END
-        │   ┌─ compress ──┘
-        │   │ (旧历史 → 摘要 + 最近 N 轮，RemoveMessage 重建)
-        │   ▼
-        │  call_llm
-        │   │
-        │   │ (有 tool_calls)
-        │   ▼
-        │ guard ──(approve / noop)──► call_tool
-        │   │                             │
-        │   │ (reject)                    │
-        └───┴─────────────────────────────┘
-                回到 call_llm：reject 时跳过工具，下一轮仍可能再产 tool_calls
+call_llm 先检查工具预算。总轮次达限时收尾，单批超限时回填原因并让模型重试。
+通过预算检查后，guard 暂停需要审批的批次。无需审批的纯检索批次可通过 Send
+分发给多个 execute_search 任务，collect_search_results 收齐后回到 call_llm。
+其余放行的批次由 call_tool 串行执行。
 
-循环没有次数上限，唯一出口是 call_llm 的「无 tool_calls」分支；
-兜底靠框架 recursion_limit——⚠️ langgraph 1.x 默认已改为 10007（_internal/_config.py，
-DEFAULT_RECURSION_LIMIT，可环境变量覆盖），等于无保险丝；应在 invoke config 显式设置
-（如 25），超出抛 GraphRecursionError。
-
-compress 只在请求起点跑一次（app 层按上次实测水位判定并经 config 传入）；
-HITL 恢复段（/api/approve）不传 compress → 恢复时不会意外二次压缩。
-
-guard 节点对 requires_approval 的工具调用 interrupt 挂起，等用户审批后恢复
-（需 checkpointer 支持；生产换持久化实现，学习阶段用 MemorySaver）。
+上下文压缩只从 START 进入，审批恢复直接从中断的 guard 节点继续。
 """
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -34,7 +13,9 @@ from langgraph.graph.state import CompiledStateGraph
 from agent.nodes import (
     call_llm,
     call_tool,
+    collect_search_results,
     compress_node,
+    execute_search,
     force_answer,
     guard_node,
     reject_tool_batch,
@@ -43,15 +24,20 @@ from agent.nodes import (
     route_from_start,
 )
 from agent.state import AgentState
+from app.config import settings
+from core.dispatcher import Dispatcher
 
 
 def build_graph(llm, dispatcher, checkpointer=None, llm_tracker=None,
-                compress_keep_rounds: int | None = None) -> CompiledStateGraph:
+                compress_keep_rounds: int | None = None, *,
+                parallel_search_dispatcher: Dispatcher | None = None) -> CompiledStateGraph:
     graph = StateGraph(AgentState)
 
     graph.add_node("call_llm", call_llm(llm, dispatcher, tracker=llm_tracker))
     graph.add_node("guard", guard_node(dispatcher))
     graph.add_node("call_tool", call_tool(dispatcher))
+    graph.add_node("execute_search", execute_search(parallel_search_dispatcher or dispatcher))
+    graph.add_node("collect_search_results", collect_search_results)
     graph.add_node("reject_tool_batch", reject_tool_batch)
     # 软上限收尾节点：裸 LLM（不绑工具）——工具轮次达 max_tool_rounds 时
     # route_after_llm 分流到这里，基于已有检索结果体面作答（P0，见压测总报告 §3.4）
@@ -67,13 +53,15 @@ def build_graph(llm, dispatcher, checkpointer=None, llm_tracker=None,
     else:
         graph.add_edge(START, "call_llm")
     graph.add_edge("call_tool", "call_llm")
+    graph.add_edge("execute_search", "collect_search_results")
+    graph.add_edge("collect_search_results", "call_llm")
     graph.add_edge("reject_tool_batch", "call_llm")
     graph.add_edge("force_answer", END)
     graph.add_conditional_edges("call_llm", route_after_llm)
     graph.add_conditional_edges(
         "guard",
         route_after_guard,
-        {"approve": "call_tool", "noop": "call_tool", "reject": "call_llm"},
+        {"approve": "call_tool", "noop": "call_tool", "reject": "call_llm", "execute_search": "execute_search"},
     )
 
-    return graph.compile(checkpointer=checkpointer)
+    return graph.compile(checkpointer=checkpointer).with_config({"max_concurrency": settings.max_parallel_searches})

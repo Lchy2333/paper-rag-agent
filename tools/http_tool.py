@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, Optional
 
 import requests
@@ -10,8 +11,10 @@ from core.tool import ToolBase, ToolResult
 
 class HttpTool(ToolBase):
     """通用 HTTP 工具：行为完全由 RAGtools.json 中的配置驱动。一个配置 = 一个工具。无需再写子类。"""
-    def __init__(self, session: requests.Session, base_url: str, config: Dict[str, Any], name: str):
+    def __init__(self, session: requests.Session | None, base_url: str, config: Dict[str, Any], name: str,
+                 *, session_factory: Callable[[], requests.Session] | None = None):
         self.session = session
+        self.session_factory = session_factory
         self.base_url = base_url.rstrip("/")
         self.config = config
         self._name = name
@@ -57,19 +60,20 @@ class HttpTool(ToolBase):
         headers["X-Request-ID"] = request_id_var.get()
 
         start = time.time()
-        if self.config.get("streaming"):
-            return self._execute_streaming(url, body_args, headers, on_event, start)
+        session_scope = self.session_factory() if self.session_factory else nullcontext(self.session)
+        with session_scope as session:
+            if self.config.get("streaming"):
+                return self._execute_streaming(session, url, body_args, headers, on_event, start)
 
-        # 网络错误（超时/连接/HTTP 状态/非 JSON 响应）直接抛出，
-        # 由 Dispatcher 的 retry_call 统一判定瞬态错误并重试。
-        if method == "GET":
-            resp = self.session.get(url, params=body_args, headers=headers, timeout=30)
-        else:
-            resp = self.session.request(method, url, json=body_args, headers=headers, timeout=30)
-        resp.raise_for_status()
-        return ToolResult(success=True, data=resp.json(), latency_ms=(time.time() - start) * 1000)
+            # 网络错误交给 Dispatcher 重试。并行任务各自关闭 Session，串行工具继续复用连接。
+            if method == "GET":
+                resp = session.get(url, params=body_args, headers=headers, timeout=30)
+            else:
+                resp = session.request(method, url, json=body_args, headers=headers, timeout=30)
+            resp.raise_for_status()
+            return ToolResult(success=True, data=resp.json(), latency_ms=(time.time() - start) * 1000)
 
-    def _execute_streaming(self, url, body_args, headers, on_event, start) -> ToolResult:
+    def _execute_streaming(self, session, url, body_args, headers, on_event, start) -> ToolResult:
         """流式执行：RAG 侧 /search 改成了 SSE（进度事件 + 最终 result），
         这里逐行解析 SSE，进度事件实时转发给 on_event，最终结果收集后返回。
 
@@ -78,8 +82,7 @@ class HttpTool(ToolBase):
         中文变成乱码。必须取原始字节后手动 decode("utf-8")。
         """
         timeout = self.config.get("timeout", 60)
-        with self.session.post(url, json=body_args, headers=headers,
-                               timeout=timeout, stream=True) as resp:
+        with session.post(url, json=body_args, headers=headers, timeout=timeout, stream=True) as resp:
             resp.raise_for_status()
             final = None
             evt = ""
