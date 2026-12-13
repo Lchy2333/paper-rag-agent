@@ -181,8 +181,11 @@ async def chat_stream(req: ChatRequest, request: Request, user=CurrentUser):
             "thread_id": thread_id,
             "user_id": str(user["id"]),
             "cancel_event": cancel_event,
+            "parallel_search_slots": threading.BoundedSemaphore(request.app.state.settings.max_parallel_searches),
             "compress": compress,
         },
+        # 同步 SSE 有一个 LangGraph 后台线程等待事件。额外留出一个线程，检索仍由信号量限并发。
+        "max_concurrency": request.app.state.settings.max_parallel_searches + 1,
         # 硬保险丝：langgraph 1.x 默认 10007 等于无保险丝，必须显式设置（P0）
         "recursion_limit": request.app.state.settings.recursion_limit,
         "callbacks": [usage_handler],

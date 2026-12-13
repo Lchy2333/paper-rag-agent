@@ -8,6 +8,7 @@
 """
 import json
 import logging
+from contextlib import nullcontext
 from typing import Any, Callable, Dict
 
 from langchain_core.messages import (
@@ -15,19 +16,22 @@ from langchain_core.messages import (
     HumanMessage,
     RemoveMessage,
     SystemMessage,
+    ToolCall,
     ToolMessage,
 )
 from langchain_core.runnables import RunnableConfig
 from langgraph.config import get_stream_writer
 from langgraph.graph import END
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
-from langgraph.types import interrupt
+from langgraph.types import Overwrite, Send, interrupt
 
 from app.config import settings
 from app.span import span
 from core.dispatcher import Dispatcher
 from core.retry import is_transient
 from core.stream_guard import GenerationCancelled, iter_stream_with_guard
+
+from agent.state import AgentState
 
 logger = logging.getLogger(__name__)
 
@@ -126,73 +130,91 @@ def call_llm(llm, dispatcher: Dispatcher, tracker=None) -> Callable:
     return node
 
 
-def call_tool(dispatcher: Dispatcher) -> Callable:
-    """节点：执行最后一条 assistant 消息里的所有工具调用，返回 tool 消息。
+def _check_tool_cancellation(config: RunnableConfig | None) -> None:
+    cancel_event = ((config or {}).get("configurable") or {}).get("cancel_event")
+    if cancel_event is not None and cancel_event.is_set():
+        raise GenerationCancelled()
 
-    config 里可携带 user_id（由 /chat 路由从认证上下文注入，LLM 不可见），
-    经 Dispatcher 透传给工具作为 X-User-ID 头（多用户文档隔离）。
-    """
+
+def _execute_tool_call(
+    dispatcher: Dispatcher, tc: ToolCall, config: RunnableConfig | None, writer: Callable | None = None,
+) -> ToolMessage:
+    user_id = ((config or {}).get("configurable") or {}).get("user_id")
+    name = tc["name"]
+    args = json.dumps(tc["args"])
+    logger.info("Calling tool: %s(%s) user_id=%s", name, args, user_id)
+    if writer is not None:
+        query = str((tc["args"] or {}).get("query", ""))
+        label = f"正在调用工具 {name}"
+        label += f"（检索词：{query}）…" if query else "…"
+        writer({"label": label if len(label) <= 100 else label[:97] + "…"})
+
+    with span(f"tool.{name}") as sp:
+        result = dispatcher.dispatch(name, args, user_id=user_id, on_event=writer)
+        if not result.success:
+            sp.ok = 0
+    if writer is not None and result.success and isinstance(result.data, dict):
+        total = result.data.get("total_chunks")
+        if total is not None:
+            writer({"label": f"检索完成 · 命中 {total} 条相关片段"})
+    content = result.data if result.success else f"工具执行失败: {result.error}"
+    return ToolMessage(content=str(content), tool_call_id=tc["id"], status="success" if result.success else "error")
+
+
+def _add_tool_round_advice(messages: list, tool_msgs: list[ToolMessage]) -> None:
+    rounds = _tool_rounds_since_human(messages)
+    if rounds < 2 or not tool_msgs:
+        return
+    advice = "请基于已有证据直接回答，并明确说明未找到的部分。"
+    if rounds == 2:
+        advice = (
+            "请先评估已有证据。仅当缺少会改变结论的具体证据且已有明确线索"
+            "（例如正文指向某个附录、表格或引用）时，可以补查第 3 轮。"
+            "若只是更换近义词，或没有明确线索，请基于已有证据作答，并说明未找到的部分。"
+        )
+    last = tool_msgs[-1]
+    tool_msgs[-1] = last.model_copy(update={"content": f"{last.content}\n\n[系统提示] {advice}"})
+
+
+def call_tool(dispatcher: Dispatcher) -> Callable:
+    """按原调用顺序执行普通工具批次。"""
     def node(state: Dict[str, Any], config: RunnableConfig | None = None) -> Dict[str, Any]:
-        # 兼容：graph.invoke 会传 config；测试直接调用 node(state) 时 config=None
-        user_id = None
-        cancel_event = None
-        if config:
-            configurable = config.get("configurable") or {}
-            user_id = configurable.get("user_id")
-            cancel_event = configurable.get("cancel_event")
         try:
-            writer = get_stream_writer() or None
-        except Exception:
+            writer = get_stream_writer()
+        except RuntimeError:  # 节点也可直接调用，此时没有图流上下文
             writer = None
-        last = state["messages"][-1]
         tool_msgs = []
-        for tc in last.tool_calls:
-            # 用户中途停止：在下个工具调用前也检查一次（停在工具边界）
-            if cancel_event is not None and cancel_event.is_set():
-                raise GenerationCancelled()
-            name = tc["name"]
-            args = json.dumps(tc["args"])
-            logger.info("Calling tool: %s(%s) user_id=%s", name, args, user_id)
-            if writer is not None:
-                # 带上检索词，用户能看出正在用什么词搜（如 search_rag 的 query）
-                tool_args = tc["args"] or {}
-                query = str(tool_args.get("query", ""))
-                if query:
-                    label = f"正在调用工具 {name}（检索词：{query}）…"
-                    if len(label) > 100:  # 超长检索词截断，避免进度行过长
-                        label = label[:97] + "…"
-                else:
-                    label = f"正在调用工具 {name}…"
-                writer({"label": label})
-            # span 按工具名分组（tool.search_papers / tool.upload …）：阶段 P95 天然按工具统计。
-            # 工具失败不上抛（Dispatcher 转 ToolResult 正常回填）——ok 必须手动标，
-            # 否则失败请求的 span 恒为 ok=1，阶段错误率统计会漏。
-            with span(f"tool.{name}") as sp:
-                result = dispatcher.dispatch(name, args, user_id=user_id, on_event=writer)
-                if not result.success:
-                    sp.ok = 0
-            content = result.data if result.success else f"工具执行失败: {result.error}"
-            if writer is not None and result.success and isinstance(result.data, dict):
-                total = result.data.get("total_chunks")
-                if total is not None:
-                    writer({"label": f"检索完成 · 命中 {total} 条相关片段"})
-            tool_msgs.append(ToolMessage(content=str(content), tool_call_id=tc["id"]))
-        # 动态收口提示（第 2 轮起追加）：写在最后一条工具结果的末尾——位置新鲜
-        # （模型当下必读），比系统提示更抗上下文稀释。232s 案例的教训：滚雪球时
-        # 第 0 位的系统约束会被 23 轮工具结果淹没，而最新的工具结果永远是焦点。
-        rounds = _tool_rounds_since_human(state["messages"])
-        if rounds >= 2 and tool_msgs:
-            advice = "请基于已有证据直接回答，并明确说明未找到的部分。"
-            if rounds == 2:
-                advice = (
-                    "请先评估已有证据。仅当缺少会改变结论的具体证据且已有明确线索"
-                    "（例如正文指向某个附录、表格或引用）时，可以补查第 3 轮。"
-                    "若只是更换近义词，或没有明确线索，请基于已有证据作答，并说明未找到的部分。"
-                )
-            tool_msgs[-1].content += f"\n\n[系统提示] {advice}"
+        for tc in state["messages"][-1].tool_calls:
+            _check_tool_cancellation(config)
+            tool_msgs.append(_execute_tool_call(dispatcher, tc, config, writer))
+        _add_tool_round_advice(state["messages"], tool_msgs)
         return {"messages": tool_msgs}
 
     return node
+
+
+def execute_search(dispatcher: Dispatcher) -> Callable:
+    """执行一个 Send 派发的检索，只记录本批结果，避免逐路进度交错。"""
+    def node(tool_call: ToolCall, config: RunnableConfig) -> Dict[str, Any]:
+        slots = config.get("configurable", {}).get("parallel_search_slots")
+        with slots if slots is not None else nullcontext():
+            _check_tool_cancellation(config)
+            result = _execute_tool_call(dispatcher, tool_call, config)
+        _check_tool_cancellation(config)
+        return {"parallel_search_results": [result]}
+
+    return node
+
+
+def collect_search_results(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+    """收齐整批后再回填，让模型按原调用顺序读取结果。"""
+    _check_tool_cancellation(config)
+    results = {msg.tool_call_id: msg for msg in state["parallel_search_results"]}
+    tool_msgs = [results[tc["id"]] for tc in state["messages"][-1].tool_calls]
+    _add_tool_round_advice(state["messages"], tool_msgs)
+    failures = sum(msg.status == "error" for msg in tool_msgs)
+    get_stream_writer()({"label": f"并行检索结束 · 共 {len(tool_msgs)} 条，失败 {failures} 条"})
+    return {"messages": tool_msgs, "parallel_search_results": Overwrite([])}
 
 
 def route_after_llm(state: Dict[str, Any]) -> str:
@@ -303,9 +325,23 @@ def guard_node(dispatcher: Dispatcher) -> Callable:
     return node
 
 
-def route_after_guard(state: Dict[str, Any]) -> str:
-    """条件边：guard 决策 → approve/noop 走 call_tool，reject 跳过工具回 call_llm。"""
-    return state.get("route", "approve")
+def route_after_guard(state: Dict[str, Any]) -> str | list[Send]:
+    """只有无需审批、参数已齐全的纯检索批次才分发给并行节点。"""
+    decision = state.get("route", "approve")
+    if decision != "noop":
+        return decision
+    messages = state.get("messages") or []
+    calls = messages[-1].tool_calls if messages and isinstance(messages[-1], AIMessage) else []
+    if len(calls) < 2 or not all(
+        tc["name"] == "search_rag" and tc.get("id")
+        and isinstance(tc["args"].get("query"), str) and tc["args"]["query"].strip()
+        for tc in calls
+    ):
+        return decision
+    if len({tc["id"] for tc in calls}) != len(calls):
+        return decision
+    get_stream_writer()({"label": f"正在并行检索 {len(calls)} 条查询…"})
+    return [Send("execute_search", tc) for tc in calls]
 
 
 # ── 上下文压缩（摘要 + 前 N 轮）────────────────────────────────────────────

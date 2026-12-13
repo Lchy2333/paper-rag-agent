@@ -63,7 +63,8 @@ class Settings(BaseSettings):
                                 # 达到后 route_after_llm 分流到 force_answer：裸 LLM
                                 # （不绑工具，物理无法再发 tool_calls）强制收尾，
                                 # 用户仍能拿到基于已有检索结果的回答（体面降级）
-    max_tool_calls_per_round: int = Field(default=5, ge=1)  # 一条 AI 消息允许执行的工具调用数
+    max_tool_calls_per_round: int = Field(default=4, ge=1)  # 一条 AI 消息允许执行的工具调用数
+    max_parallel_searches: int = Field(default=3, ge=1)  # 单次图运行的并行检索任务数
     recursion_limit: int = 20   # 硬上限：随 invoke config 传给 LangGraph 的保险丝，
                                 # 超出抛 GraphRecursionError（gen() 捕获转 SSE error，
                                 # 正常流量到不了这里——软上限才是主力）。

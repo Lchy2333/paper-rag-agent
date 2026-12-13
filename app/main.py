@@ -84,17 +84,26 @@ def _format_duration(seconds: float) -> str:
 
 def build_agent():
     """构建 LLM + 工具 registry + dispatcher + LangGraph。"""
-    registry = ToolRegistry()
-    session = requests.Session()
-    # 服务间鉴权：所有 HttpTool 请求自动携带 X-API-Key（RAG 侧校验）
-    if settings.rag_api_key:
-        session.headers["X-API-Key"] = settings.rag_api_key
+    def create_rag_session() -> requests.Session:
+        session = requests.Session()
+        if settings.rag_api_key:
+            session.headers["X-API-Key"] = settings.rag_api_key
+        return session
 
+    registry = ToolRegistry()
+    session = create_rag_session()
     configs = json.loads(settings.tools_config.read_text(encoding="utf-8"))
     for name, cfg in configs.items():
         registry.register(HttpTool(session, settings.rag_base_url, cfg, name))
 
     dispatcher = Dispatcher(registry)
+    parallel_search_dispatcher = None
+    if search_config := configs.get("search_rag"):
+        parallel_registry = ToolRegistry()
+        parallel_registry.register(HttpTool(
+            None, settings.rag_base_url, search_config, "search_rag", session_factory=create_rag_session,
+        ))
+        parallel_search_dispatcher = Dispatcher(parallel_registry)
     llm = ChatOpenAI(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key,
@@ -118,6 +127,7 @@ def build_agent():
     llm_tracker = LLMHealthTracker()
     graph = build_graph(
         llm, dispatcher, checkpointer,
+        parallel_search_dispatcher=parallel_search_dispatcher,
         llm_tracker=llm_tracker,
         compress_keep_rounds=(
             settings.compression_keep_rounds if settings.context_compression_enabled else None
