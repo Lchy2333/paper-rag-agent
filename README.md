@@ -1,12 +1,22 @@
 # paper-rag-agent
 
+简体中文 · [English](README.en.md)
+
 学术论文检索 + RAG agent：**FastAPI + LangGraph** 服务。
 
 由 paper-rag-agent-MVP 升级而来：自研 StateGraph 引擎替换为官方 `langgraph`，新增 FastAPI 服务层。
 已落地**多用户隔离 + 对话持久化**（PostgreSQL checkpointer + JWT 认证 + 线程归属绑定）+ **BFF 文档管理转发**（前端经 agent 中转访问 RAG）。
 
-> **生产部署**：已容器化（`Dockerfile`，单 worker）。完整编排（postgres + rag + agent + fronted）
-> 在 [paper-rag-deploy](https://github.com/Lchy2333/paper-rag-deploy) 仓，`docker compose up -d --build` 一键拉起。
+服务通过 FastAPI 提供用户认证、流式聊天和人工审批接口。LangGraph 编排模型与检索工具，PostgreSQL 保存会话状态和用量。完整部署见下方关联仓库。
+
+## 关联仓库
+
+| 仓库 | 职责 |
+| --- | --- |
+| [paper-rag-backend](https://github.com/Lchy2333/paper-rag-backend) | PDF 摄入与混合检索 |
+| [paper-rag-fronted](https://github.com/Lchy2333/paper-rag-fronted) | Vue Web 应用 |
+| [paper-rag-deploy](https://github.com/Lchy2333/paper-rag-deploy) | Docker Compose 编排与发布脚本 |
+| [paper-rag-mcp](https://github.com/Lchy2333/paper-rag-mcp) | 通过 MCP 提供论文库工具 |
 
 ## 项目结构
 
@@ -26,9 +36,9 @@ app/                  # FastAPI 服务层
   api/health.py         # GET /health（分层：status 存活 / checks 就绪）
   api/llm_check.py      # POST /api/llm/check（LLM 就绪验证，BYOK 复用）
 agent/                # LangGraph 层
-  state.py              # AgentState（messages / route 通道）
-  nodes.py              # call_llm / call_tool / guard_node（审批；call_llm 记录 LLM 健康被动信号）
-  graph.py              # 官方 StateGraph 组装 ReAct 图（含 HITL 护栏）
+  state.py              # AgentState（消息、审批决定、并行检索临时结果）
+  nodes.py              # 模型、预算路由、审批、串行工具、并行检索与汇总
+  graph.py              # 组装 ReAct 图并设置单次运行的并发上限
 core/                 # 核心抽象层（与业务无关）
   tool.py / registry.py / dispatcher.py / retry.py
   rag_proxy.py          # BFF 转发器：注入可信 X-User-ID + X-API-Key，上传大超时
@@ -44,24 +54,22 @@ tests/                # 测试
 
 ## 图结构
 
+```text
+START → 可选 compress → call_llm → route_after_llm
+  ├─ 无工具调用 → END
+  ├─ 达到工具轮次上限 → force_answer → END
+  ├─ 单批调用超限 → reject_tool_batch → call_llm
+  └─ 预算允许 → guard → route_after_guard
+       ├─ 拒绝 → call_llm
+       ├─ 符合并行条件 → Send → execute_search × N → collect_search_results → call_llm
+       └─ 其他放行批次 → call_tool → call_llm
 ```
-                          START
-                            │
-                            ▼
-        ┌─────────────────► call_llm ──(无 tool_calls)──► END
-        │                   │
-        │                   │ (有 tool_calls)
-        │                   ▼
-        │                 guard ──(approve / noop)──► call_tool
-        │                   │                             │
-        │                   │ (reject)                    │
-        └───────────────────┴─────────────────────────────┘
-                回到 call_llm：reject 时跳过工具，下一轮仍可能再产 tool_calls
 
-循环没有次数上限，唯一出口是 call_llm 的「无 tool_calls」分支；
-兜底靠框架 recursion_limit——⚠️ langgraph 1.x 默认已改为 10007（可环境变量覆盖），
-等于无保险丝；应在 invoke config 显式设置（如 25），超出抛 GraphRecursionError。
-```
+单批默认最多 **4 条**调用。超限时整批跳过，逐条回填未执行原因，模型可在剩余轮次内调整。总轮次按本次提问中带工具调用的模型回复计数，含超限批次。第 **4** 轮仍提出工具调用时，`force_answer` 回填未执行结果，用不绑定工具的模型收尾。同步聊天、流式聊天和审批恢复均显式设置 `recursion_limit`，默认 **20** 个图执行步。
+
+`guard` 返回 `noop` 且整批至少两条时，只有全部为 `search_rag`、查询非空且调用 ID 齐全互异的批次才走并行。默认最多同时执行 **3 条**。汇总节点等整批完成，按原 `tool_call_id` 和调用顺序写回 `messages`，再清空临时结果。有一路工具失败时，其错误和其他路的成功结果一起回填。单条、混合批次及审批放行的批次仍走串行。
+
+用户明确指向论文时，系统提示要求优先利用可靠的 `document_ids`。缺少 ID 时先查 `documents_list`，拿到结果后再发起依赖它的检索。未指定论文时按主题检索。通常两轮内作答，有明确线索且缺少会改变结论的证据时才建议补查第三轮。提示词在启动时组装，新会话使用当前版本，已有会话恢复 checkpoint 中的系统消息。
 
 ## 流式对话与随时停止（SSE，2026-10 上线）
 
@@ -80,6 +88,8 @@ event: error    → 执行失败
 
 - **三种事件源**：`graph.stream(stream_mode=["values","custom","messages"])`——`custom`（节点/工具插桩的阶段进度）、`messages`（LLM 逐字 token）、`values`（检测审批挂起）。
 - **节点插桩**：`call_llm` / `call_tool` 用 `get_stream_writer()` 发阶段事件；`HttpTool` 消费 RAG 的 `/search` SSE 进度（`search_rag` 标记 `"streaming": true`）。
+- 并行分支只发送批次开始和结束的 `stage` 事件，结束时带总数和失败数。正文只转发 `call_llm` 和 `force_answer` 的文本，并过滤 `ToolMessage`。无需为批次进度改前端协议。
+- 同步 SSE 会在每次图运行的 LangGraph 后台执行器中用一个位置等待流事件。默认流式池预留 4 个位置，由请求内信号量限制实际检索数为 3。AnyIO 的工作线程额度另算。并行 HTTP 每次请求尝试用独立 Session 并在结束后关闭，串行工具和文档代理继续复用原 Session。
 - **用同步 `graph.stream` 而非 `astream`**：`PostgresSaver` 只实现了同步 checkpoint 方法，`astream` 会抛 `NotImplementedError`（已在 `/chat/stream` 注释说明）。
 - **主动停止**：`/chat/cancel` 设置取消标记（`threading.Event`）；`call_llm` 的队列消费者每轮最多等待 0.5 秒并检查标记，收到 chunk 后也检查，无需等待下一个 chunk。取消时抛 `GenerationCancelled`，SSE 以 `event: cancel` 收尾。数据到达即返回，不会固定延迟 0.5 秒；首响应期限不重置，短轮询不触发重试。此机制不强杀上游读取线程；同步工具仍在调用前检查，执行中不能立即停止。
 - **Token 用量统计（2026-10）**：`core/usage.py` 的 `UsageCallbackHandler` 挂 `config["callbacks"]`（节点零改动），`on_llm_end` 读 `usage_metadata` 累加（含子图内调用）；`event: usage` 载荷含 `query_total`（本次 query 增量）与 `session_total`（会话累计，基线 = SUM `query_usage` 表）。请求结束落库（`finally`，cancel/error 也落），前端消息下方 + 底部栏展示。
@@ -121,6 +131,8 @@ event: error    → 执行失败
 
 ## 快速开始
 
+本地开发使用 Python 3.12、PostgreSQL、已启动的 PaperRAG Backend，以及 OpenAI 兼容模型的凭据。以下命令从仓库根目录执行。
+
 ### 1. 准备 PostgreSQL
 
 - 建库：`paper_rag_agent`（与 RAG 的 `paper_rag` 分库，共用同一 PG 实例）
@@ -129,14 +141,28 @@ event: error    → 执行失败
   - `migrations/002_threads_pinned.sql`：threads 加 pinned 列
   - `migrations/003_query_usage.sql`：query_usage 表（token 用量明细，会话累计的事实源）
   - `migrations/004_query_usage_last_input.sql`：query_usage 加 `last_input_tokens`（上下文水位）
+执行以下命令初始化本地新库。
+
+```bash
+createdb -U postgres paper_rag_agent
+psql -U postgres -d paper_rag_agent -v ON_ERROR_STOP=1 -f migrations/001_init.sql
+psql -U postgres -d paper_rag_agent -v ON_ERROR_STOP=1 -f migrations/002_threads_pinned.sql
+psql -U postgres -d paper_rag_agent -v ON_ERROR_STOP=1 -f migrations/003_query_usage.sql
+psql -U postgres -d paper_rag_agent -v ON_ERROR_STOP=1 -f migrations/004_query_usage_last_input.sql
+```
+
 - `checkpoints` 系列表由 `PostgresSaver.setup()` 启动时自动创建
 
 ### 2. 配置 .env
 
 ```bash
-copy .env.example .env
-# 必填：LLM_BASE_URL / LLM_API_KEY / LLM_MODEL、DATABASE_URL、JWT_SECRET
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+cp .env.example .env
 ```
+
+Windows PowerShell 下，用 `& .\.venv\Scripts\Activate.ps1` 激活环境，用 `Copy-Item .env.example .env` 复制模板。
 
 关键项：
 
@@ -156,26 +182,28 @@ RAG_API_KEY=your-rag-api-key
 DATABASE_URL=postgresql://postgres:密码@localhost:5432/paper_rag_agent
 JWT_SECRET=<随机串，python -c "import secrets; print(secrets.token_urlsafe(48))">
 JWT_EXPIRE_MINUTES=10080
+MAX_TOOL_CALLS_PER_ROUND=4
+MAX_PARALLEL_SEARCHES=3
 ```
 
 > ⚠️ **启动校验**（`app/config.py` `ensure_runtime()`）：LLM 三要素（base_url/api_key/model）缺失 → 拒绝启动；
 > `APP_ENV=prod` 时 JWT_SECRET / RAG_API_KEY / 生产库缺失也拒绝启动。密钥一律零默认值，不提供兜底 key。
 
-### 3. 创建用户并启动
+### 3. 启动并验证
 
 ```bash
-# 建库建表后，用注册接口或直接插库创建用户（如 admin）
-uvicorn app.main:app --reload --port 8001
+python -m uvicorn app.main:app --reload --port 8001
 ```
+
+访问 `http://localhost:8001/health` 检查服务状态，通过 `http://localhost:8001/docs` 查看 API。开启注册时可通过注册接口创建用户，再登录取得 JWT。
 
 ## 测试
 
 ```bash
-.venv\Scripts\activate
-pytest tests\ -v
+python -m pytest tests -v
 ```
 
-测试用 FakeClient 模拟 LLM，不依赖真实网络与数据库。
+测试使用假模型、假工具、内存 checkpoint 和本地 HTTP 桩，覆盖 4 条调用中第 4 条等候、并行乱序和部分失败、取消后跳过排队任务、SSE 上报和独立 HTTP Session。无需真实模型、RAG 或数据库。本轮实现的全量回归为 153 项。
 
 ## API
 
@@ -190,6 +218,7 @@ pytest tests\ -v
 | `/api/chat/cancel` | POST | Bearer | **中断**指定会话正在进行的生成（幂等，归属校验） |
 | `/api/approve` | POST | Bearer | HITL 审批（越权 403 / 不存在 404） |
 | `GET /api/threads` | GET | Bearer | 列自己的会话（置顶优先） |
+| `GET /api/threads/{id}/messages` | GET | Bearer | 读取会话历史消息 |
 | `GET /api/threads/{id}/usage` | GET | Bearer | 会话累计用量 + 上下文占用（切换会话时恢复展示） |
 | `PATCH /api/threads/{id}` | PATCH | Bearer | 改名 / 置顶 |
 | `DELETE /api/threads/{id}` | DELETE | Bearer | 删除会话（连带对话快照） |
@@ -236,3 +265,7 @@ curl -N -X POST http://localhost:8001/api/chat/stream \
 
 > 注意：`user_id` 不要写进 schema——它由 `HttpTool` 从认证上下文自动注入 `X-User-ID` 头，
 > LLM 不应看到、也无法伪造。`ask_rag` 工具已移除（ask 是 RAG 侧全局检索接口，仅管理员直接调用）。
+
+## 部署
+
+完整服务编排见 [paper-rag-deploy](https://github.com/Lchy2333/paper-rag-deploy)。生产环境设置 `APP_ENV=prod`，并显式提供数据库连接和服务凭据。架构与设计决策见 [architecture.md](architecture.md)。
